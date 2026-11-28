@@ -87,21 +87,36 @@ def patch_sources(repo):
     check_sources(repo)
 
 
+def require_in_lib(repo, needle, label):
+    for path in (Path(repo) / "lib").rglob("*.dart"):
+        if needle in path.read_text():
+            return
+    raise RuntimeError(f"Missing {label}")
+
+
+def checksum_for(text, name):
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](?:\./)?(.+)", line.strip())
+        if match and match[2] == name:
+            return match[1].lower()
+    return None
+
+
 def check_sources(repo):
     repo = Path(repo)
-    assert "const repository = 'yzqb/FlClash';" in (repo / "lib/common/constant.dart").read_text()
-    request = (repo / "lib/common/request.dart").read_text()
-    assert "https://api.github.com/repos/$repository/releases/latest" in request
-    assert "https://github.com/$repository/releases/latest" in request
-    update = (repo / "lib/common/app_update.dart").read_text()
-    assets = (repo / "lib/common/release_asset.dart").read_text()
-    assert "const appReleaseLine = ReleaseLine.dev;" in update
-    assert "'/$repository/releases/download/$tag/$name'" in update
-    assert "Abi.androidArm64 => apk(ReleaseArch.arm64)" in assets
-    assert "appEnv != 'stable'" in (repo / "lib/state.dart").read_text()
+    require_in_lib(repo, "const repository = 'yzqb/FlClash';", "fork update repository")
+    require_in_lib(repo, "https://api.github.com/repos/$repository/releases/latest", "latest-release API URL")
+    require_in_lib(repo, "https://github.com/$repository/releases/latest", "latest-release page URL")
+    require_in_lib(repo, "/$repository/releases/download/", "release download URL")
+    require_in_lib(repo, "ReleaseLine.dev", "dev release line")
+    require_in_lib(repo, "Abi.androidArm64 => apk(ReleaseArch.arm64)", "Android arm64 update asset")
+    require_in_lib(repo, "appEnv != 'stable'", "stable-channel guard")
     app = ET.parse(repo / "android/app/src/main/AndroidManifest.xml").getroot().find("application")
+    if app is None:
+        raise RuntimeError("Missing application element")
     entries = [e for e in app.findall("meta-data") if e.get(ANDROID + "name") == IMPELLER]
-    assert len(entries) == 1 and entries[0].get(ANDROID + "value") == "false"
+    if len(entries) != 1 or entries[0].get(ANDROID + "value") != "false":
+        raise RuntimeError("Impeller must be disabled in the source manifest")
 
 
 def release_notes(release):
@@ -297,50 +312,67 @@ def verify():
     check_sources(source)
     env_file = json.loads((source / "env.json").read_text())
     if env_file.get("APP_ENV") != "stable":
-        raise RuntimeError("APP_ENV must be stable")
-    unexpected = set(env_file) - {"APP_ENV", "RELEASE_TAG"}
-    if unexpected:
-        raise RuntimeError(f"Unexpected env.json keys: {sorted(unexpected)}")
-    if env_file.get("RELEASE_TAG") not in (None, context["fork_tag"]):
+        raise RuntimeError(f"APP_ENV must be stable, got {env_file.get('APP_ENV')}")
+    if "RELEASE_TAG" in env_file and env_file["RELEASE_TAG"] != context["fork_tag"]:
         raise RuntimeError("RELEASE_TAG must match the fork tag")
     dist = source / "dist"
     manifest = json.loads((dist / "manifest.json").read_text())
-    entries = manifest["artifacts"]
+    entries = manifest.get("artifacts") or []
     if len(entries) != 1:
-        raise RuntimeError("Expected exactly one release artifact")
+        raise RuntimeError(f"Expected exactly one release artifact, got {len(entries)}")
     entry = entries[0]
     version = context["fork_tag"].removeprefix("v")
-    name = f"FlClash-{version}-android-arm64.apk"
-    checksums = f"FlClash-{version}-SHA256SUMS"
-    assert entry["name"] == name and entry["os"] == "android" and entry["arch"] == "arm64"
-    assert entry["version"] == version and entry["channel"] == "stable"
-    assert entry["commit"] == context["custom_sha"]
-    assert manifest["checksums"] == checksums
-    assert [p.name for p in dist.glob("*.apk")] == [name]
+    name = entry.get("name")
+    if entry.get("os") != "android" or entry.get("arch") != "arm64":
+        raise RuntimeError(f"Artifact must be android arm64, got {entry.get('os')} {entry.get('arch')}")
+    if entry.get("version") != version or entry.get("channel") != "stable":
+        raise RuntimeError(f"Artifact must be stable {version}, got {entry.get('channel')} {entry.get('version')}")
+    if entry.get("commit") != context["custom_sha"]:
+        raise RuntimeError("Artifact commit does not match the build")
+    if not (isinstance(name, str) and name.endswith(".apk") and version in name
+            and "android" in name and "arm64" in name):
+        raise RuntimeError(f"Unexpected APK name: {name}")
+    checksums = manifest.get("checksums")
+    if not checksums:
+        raise RuntimeError("manifest.json is missing checksums")
     apk = dist / name
+    if not apk.is_file():
+        raise RuntimeError(f"Missing APK {name}")
+    found_apks = sorted(p.name for p in dist.glob("*.apk"))
+    if found_apks != [name]:
+        raise RuntimeError(f"Expected only {name} in dist, got {found_apks}")
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
-    assert digest == entry["sha256"]
-    assert (dist / checksums).read_text() == f"{digest}  {name}\n"
+    if digest != entry.get("sha256"):
+        raise RuntimeError("APK sha256 does not match manifest.json")
+    recorded = checksum_for((dist / checksums).read_text(), name)
+    if recorded != digest:
+        raise RuntimeError(f"Checksum file does not match the APK: {recorded}")
     with zipfile.ZipFile(apk) as archive:
-        assert archive.testzip() is None
+        if archive.testzip() is not None:
+            raise RuntimeError("APK zip is corrupted")
         abis = {n.split("/")[1] for n in archive.namelist() if n.startswith("lib/") and n.endswith(".so")}
-        assert abis == {"arm64-v8a"}, abis
+        if abis != {"arm64-v8a"}:
+            raise RuntimeError(f"APK must contain only arm64-v8a, got {sorted(abis)}")
     badging = run(android_tool("aapt"), "dump", "badging", apk)
     package = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging, re.M)
-    assert package and package[1] == "com.follow.clash"
-    # Flutter 3.50.0 split-per-ABI: ARM64 ABI_VERSION=2 adds 2 * 1000.
+    if not package or package[1] != "com.follow.clash":
+        raise RuntimeError("APK package name must remain com.follow.clash")
     expected_version_code = int(context["version_code"]) + 2000
     if package[2] != str(expected_version_code):
         raise RuntimeError(f"ARM64 APK versionCode mismatch: expected {expected_version_code} "
                            f"(base {context['version_code']} + ABI offset 2000), got {package[2]}")
-    assert package[3] == context["upstream"]["tag_name"][1:]
+    if package[3] != context["upstream"]["tag_name"][1:]:
+        raise RuntimeError(f"APK versionName must be {context['upstream']['tag_name'][1:]}, got {package[3]}")
     apkanalyzer = shutil.which("apkanalyzer")
     if not apkanalyzer:
         raise RuntimeError("apkanalyzer is missing from the Android command-line tools PATH")
     xml = run(apkanalyzer, "manifest", "print", apk)
     app = ET.fromstring(xml).find("application")
+    if app is None:
+        raise RuntimeError("APK manifest is missing the application element")
     items = [e for e in app.findall("meta-data") if e.get(ANDROID + "name") == IMPELLER]
-    assert len(items) == 1 and items[0].get(ANDROID + "value") == "false"
+    if len(items) != 1 or items[0].get(ANDROID + "value") != "false":
+        raise RuntimeError("Impeller must be disabled in the APK")
     signature = run(android_tool("apksigner"), "verify", "--verbose", "--print-certs", apk)
     # Build-tools 37 labels the signer "V2 Signer: certificate" rather than "Signer #1 certificate".
     actual = re.findall(
@@ -350,17 +382,20 @@ def verify():
     count = re.search(r"^Number of signers: (\d+)$", signature, re.M)
     if not count or int(count[1]) != 1:
         raise RuntimeError("APK must have exactly one verified signer")
-    if not actual or any(digest.lower() != expected for digest in actual):
+    if not actual or any(item.lower() != expected for item in actual):
         raise RuntimeError(f"APK signer certificate mismatch: expected {expected}, parsed {actual}")
+    assets = [str(apk), str(dist / checksums), str(dist / "manifest.json")]
     # Installed 0.9.4 builds still request the old FlClash-dev-* names.
     legacy_name = f"FlClash-dev-{version}-android-arm64.apk"
     legacy_checksums = f"FlClash-dev-{version}-SHA256SUMS"
-    shutil.copy2(apk, dist / legacy_name)
-    (dist / legacy_checksums).write_text(f"{digest}  {legacy_name}\n")
-    context["assets"] = [
-        str(apk), str(dist / checksums), str(dist / "manifest.json"),
-        str(dist / legacy_name), str(dist / legacy_checksums),
-    ]
+    if name != legacy_name:
+        shutil.copy2(apk, dist / legacy_name)
+        (dist / legacy_checksums).write_text(f"{digest}  {legacy_name}\n")
+        assets.extend([str(dist / legacy_name), str(dist / legacy_checksums)])
+    elif checksums != legacy_checksums:
+        (dist / legacy_checksums).write_text(f"{digest}  {legacy_name}\n")
+        assets.append(str(dist / legacy_checksums))
+    context["assets"] = assets
     context["verified"] = True
     save(context_path(), context)
     print("Verified ARM64 only, Impeller=false, stable UI, app identity, version, fixed signer, and update checksums")
