@@ -2,7 +2,8 @@ name: Android arm64 stable
 
 on:
   schedule:
-    - cron: '0 8 * * 6'
+    - cron: '17 5 * * 0'
+      timezone: Asia/Singapore
   workflow_dispatch:
     inputs:
       upstream_tag:
