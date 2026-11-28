@@ -310,8 +310,8 @@ def verify():
         raise RuntimeError("Expected exactly one release artifact")
     entry = entries[0]
     version = context["fork_tag"].removeprefix("v")
-    name = f"FlClash-dev-{version}-android-arm64.apk"
-    checksums = f"FlClash-dev-{version}-SHA256SUMS"
+    name = f"FlClash-{version}-android-arm64.apk"
+    checksums = f"FlClash-{version}-SHA256SUMS"
     assert entry["name"] == name and entry["os"] == "android" and entry["arch"] == "arm64"
     assert entry["version"] == version and entry["channel"] == "stable"
     assert entry["commit"] == context["custom_sha"]
@@ -352,7 +352,15 @@ def verify():
         raise RuntimeError("APK must have exactly one verified signer")
     if not actual or any(digest.lower() != expected for digest in actual):
         raise RuntimeError(f"APK signer certificate mismatch: expected {expected}, parsed {actual}")
-    context["assets"] = [str(apk), str(dist / checksums), str(dist / "manifest.json")]
+    # Installed 0.9.4 builds still request the old FlClash-dev-* names.
+    legacy_name = f"FlClash-dev-{version}-android-arm64.apk"
+    legacy_checksums = f"FlClash-dev-{version}-SHA256SUMS"
+    shutil.copy2(apk, dist / legacy_name)
+    (dist / legacy_checksums).write_text(f"{digest}  {legacy_name}\n")
+    context["assets"] = [
+        str(apk), str(dist / checksums), str(dist / "manifest.json"),
+        str(dist / legacy_name), str(dist / legacy_checksums),
+    ]
     context["verified"] = True
     save(context_path(), context)
     print("Verified ARM64 only, Impeller=false, stable UI, app identity, version, fixed signer, and update checksums")
