@@ -295,8 +295,14 @@ def verify():
     context = json.loads(context_path().read_text())
     source = Path(context["source"])
     check_sources(source)
-    if json.loads((source / "env.json").read_text()) != {"APP_ENV": "stable"}:
+    env_file = json.loads((source / "env.json").read_text())
+    if env_file.get("APP_ENV") != "stable":
         raise RuntimeError("APP_ENV must be stable")
+    unexpected = set(env_file) - {"APP_ENV", "RELEASE_TAG"}
+    if unexpected:
+        raise RuntimeError(f"Unexpected env.json keys: {sorted(unexpected)}")
+    if env_file.get("RELEASE_TAG") not in (None, context["fork_tag"]):
+        raise RuntimeError("RELEASE_TAG must match the fork tag")
     dist = source / "dist"
     manifest = json.loads((dist / "manifest.json").read_text())
     entries = manifest["artifacts"]
