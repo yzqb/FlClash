@@ -66,10 +66,6 @@ def patch_sources(repo):
     text = path.read_text()
     edits = {path: one_replace(text, "const repository = 'chen08209/FlClash';",
                                "const repository = 'yzqb/FlClash';")}
-    path = repo / "lib/common/request.dart"
-    text = path.read_text()
-    edits[path] = one_replace(text, "remoteVersion.replaceAll('v', ''), version",
-                               "remoteVersion.replaceAll('v', '').split('-').first, version")
     path = repo / "android/app/src/main/AndroidManifest.xml"
     text = path.read_text()
     app = ET.fromstring(text).find("application")
@@ -95,13 +91,13 @@ def check_sources(repo):
     repo = Path(repo)
     assert "const repository = 'yzqb/FlClash';" in (repo / "lib/common/constant.dart").read_text()
     request = (repo / "lib/common/request.dart").read_text()
-    assert "remoteVersion.replaceAll('v', '').split('-').first, version" in request
     assert "https://api.github.com/repos/$repository/releases/latest" in request
     assert "https://github.com/$repository/releases/latest" in request
     update = (repo / "lib/common/app_update.dart").read_text()
+    assets = (repo / "lib/common/release_asset.dart").read_text()
     assert "const appReleaseLine = ReleaseLine.dev;" in update
     assert "'/$repository/releases/download/$tag/$name'" in update
-    assert "Abi.androidArm64 => apk(ReleaseArch.arm64)" in update
+    assert "Abi.androidArm64 => apk(ReleaseArch.arm64)" in assets
     assert "appEnv != 'stable'" in (repo / "lib/state.dart").read_text()
     app = ET.parse(repo / "android/app/src/main/AndroidManifest.xml").getroot().find("application")
     entries = [e for e in app.findall("meta-data") if e.get(ANDROID + "name") == IMPELLER]
