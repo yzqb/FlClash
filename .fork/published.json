@@ -1,8 +1,8 @@
 {
-  "upstream_tag": "v0.9.5",
-  "upstream_release_id": 459135268,
-  "fork_tag": "0.9.5",
-  "custom_sha": "3d9a367cdc261b98432e6731584ede39c40faca4",
-  "version_code": 2026110401,
-  "release_url": "https://github.com/yzqb/FlClash/releases/tag/0.9.5"
+  "upstream_tag": "v0.9.6",
+  "upstream_release_id": 483053497,
+  "fork_tag": "0.9.6",
+  "custom_sha": "6ca029e6385fd4a2333dbf323d943551bcfa71c2",
+  "version_code": 2026121614,
+  "release_url": "https://github.com/yzqb/FlClash/releases/tag/0.9.6"
 }
