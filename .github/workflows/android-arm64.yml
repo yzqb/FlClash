@@ -68,35 +68,23 @@ jobs:
         env:
           SDK_VERSION: ${{ steps.prepare.outputs.sdk }}
           NDK_VERSION: ${{ steps.prepare.outputs.ndk }}
-          RUST_VERSION: ${{ steps.prepare.outputs.rust }}
+          RUST_VERSIONS: ${{ steps.prepare.outputs.rust }}
         run: |
           yes | sdkmanager --licenses >/dev/null || true
           SDK_PLATFORM=$(python3 .fork/release.py sdk-package)
           sdkmanager "$SDK_PLATFORM" "ndk;$NDK_VERSION"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          for version in $RUST_VERSIONS; do
+            rustup toolchain install "$version" --profile minimal --target aarch64-linux-android
+          done
       - name: Install Dart dependencies
         if: steps.prepare.outputs.skip != 'true'
         working-directory: ${{ steps.prepare.outputs.source }}
         run: flutter pub get
       - name: Fetch the stable tag's pinned CA bundle
         if: steps.prepare.outputs.skip != 'true'
-        working-directory: ${{ steps.prepare.outputs.source }}
-        run: |
-          # Fail if an upstream update changes this reviewed pin; do not silently use a stale bundle.
-          python3 - <<'PY'
-          import json, os, re, subprocess, urllib.request, hashlib
-          from pathlib import Path
-          sha=json.loads(Path('.fork/build.json').read_text())['upstream_sha']
-          text=subprocess.check_output(['git','show',f'{sha}:.github/workflows/build.yaml'],text=True)
-          bundle=re.search(r'^          CA_BUNDLE: (cacert-[0-9-]+\.pem)$',text,re.M)
-          digest=re.search(r'^          CA_BUNDLE_SHA256: ([0-9a-f]{64})$',text,re.M)
-          if not bundle or not digest: raise SystemExit('Review upstream CA bundle format')
-          data=urllib.request.urlopen('https://curl.se/ca/'+bundle[1],timeout=60).read()
-          if hashlib.sha256(data).hexdigest()!=digest[1]: raise SystemExit('CA bundle checksum mismatch')
-          Path('core/Clash.Meta/component/ca/ca-certificates.crt').write_bytes(data)
-          PY
+        run: python3 .fork/release.py fetch-ca
       - name: Configure fixed release signing
         if: steps.prepare.outputs.skip != 'true'
         id: signing
@@ -133,8 +121,8 @@ jobs:
         if: steps.prepare.outputs.skip != 'true'
         working-directory: ${{ steps.prepare.outputs.source }}
         env:
-          FORK_TAG: ${{ steps.prepare.outputs.tag }}
-        run: dart tool/package.dart android --env stable --arch arm64 --tag "$FORK_TAG"
+          UPSTREAM_TAG: ${{ steps.prepare.outputs.upstream_tag }}
+        run: dart tool/package.dart android --env stable --arch arm64 --tag "$UPSTREAM_TAG"
       - name: Verify APK, signer, update names, manifest and checksums
         if: steps.prepare.outputs.skip != 'true'
         env:

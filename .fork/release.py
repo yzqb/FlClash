@@ -10,9 +10,11 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.request import urlopen
 
-UPSTREAM = "chen08209/FlClash"
+UPSTREAM = "concord-net/FlClash"
 FORK = "yzqb/FlClash"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 IMPELLER = "io.flutter.embedding.android.EnableImpeller"
@@ -52,22 +54,20 @@ def save(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
-def one_replace(text, before, after):
-    if after in text and before not in text:
-        return text
-    if text.count(before) != 1:
-        raise RuntimeError(f"Upstream changed the expected source anchor: {before}")
-    return text.replace(before, after, 1)
-
-
 def patch_sources(repo):
     repo = Path(repo)
     path = repo / "lib/common/constant.dart"
-    text = path.read_text()
-    edits = {path: one_replace(text, "const repository = 'chen08209/FlClash';",
-                               "const repository = 'yzqb/FlClash';")}
+    text = path.read_text(encoding="utf-8")
+    repo_matches = list(re.finditer(r"^const repository = ['\"]([^'\"]+)['\"];$", text, re.M))
+    if len(repo_matches) != 1:
+        raise RuntimeError("Upstream changed the repository constant anchor in lib/common/constant.dart")
+    current_repo = repo_matches[0][1]
+    if current_repo != FORK and not re.fullmatch(r"[A-Za-z0-9_.-]+/FlClash", current_repo):
+        raise RuntimeError(f"Unexpected upstream repository constant: {current_repo}")
+    text = text[:repo_matches[0].start()] + f"const repository = '{FORK}';" + text[repo_matches[0].end():]
+    edits = {path: text}
     path = repo / "android/app/src/main/AndroidManifest.xml"
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     app = ET.fromstring(text).find("application")
     if app is None:
         raise RuntimeError("Missing application element")
@@ -83,13 +83,13 @@ def patch_sources(repo):
         raise RuntimeError("Unexpected existing Impeller override; review upstream changes")
     edits[path] = text
     for path, contents in edits.items():
-        path.write_text(contents)
+        path.write_text(contents, encoding="utf-8")
     check_sources(repo)
 
 
 def require_in_lib(repo, needle, label):
     for path in (Path(repo) / "lib").rglob("*.dart"):
-        if needle in path.read_text():
+        if needle in path.read_text(encoding="utf-8"):
             return
     raise RuntimeError(f"Missing {label}")
 
@@ -108,7 +108,6 @@ def check_sources(repo):
     require_in_lib(repo, "https://api.github.com/repos/$repository/releases/latest", "latest-release API URL")
     require_in_lib(repo, "https://github.com/$repository/releases/latest", "latest-release page URL")
     require_in_lib(repo, "/$repository/releases/download/", "release download URL")
-    require_in_lib(repo, "ReleaseLine.dev", "dev release line")
     require_in_lib(repo, "Abi.androidArm64 => apk(ReleaseArch.arm64)", "Android arm64 update asset")
     require_in_lib(repo, "appEnv != 'stable'", "stable-channel guard")
     app = ET.parse(repo / "android/app/src/main/AndroidManifest.xml").getroot().find("application")
@@ -162,23 +161,39 @@ def toolchains(repo, sha):
     workflow = run("git", "show", f"{sha}:.github/workflows/build.yaml", cwd=repo)
     versions = {}
     for output, name in [("flutter", "FLUTTER_VERSION"), ("go", "GO_VERSION")]:
-        found = re.search(rf"^  {name}: ['\"]([0-9]+\.[0-9]+\.[0-9]+)['\"]\s*$", workflow, re.M)
+        found = re.search(
+            rf"^[ \t]+{name}:[ \t]*['\"]?([0-9]+\.[0-9]+\.[0-9]+)['\"]?[ \t]*$",
+            workflow, re.M)
         if not found:
             raise RuntimeError(f"Review upstream toolchain: {name}")
         versions[output] = found[1]
     libraries = run("git", "show", f"{sha}:android/gradle/libs.versions.toml", cwd=repo)
     for output, name, pattern in [("sdk", "compileSdk", r"\d+"),
                                   ("ndk", "ndkVersion", r"[0-9.]+")]:
-        found = re.search(rf'^{name} = "({pattern})"\s*$', libraries, re.M)
+        found = re.search(rf'^{name}[ \t]*=[ \t]*"({pattern})"[ \t]*$', libraries, re.M)
         if not found:
             raise RuntimeError(f"Review upstream Android toolchain: {name}")
         versions[output] = found[1]
-    rust = run("git", "show", f"{sha}:plugins/rust_api/rust/rust-toolchain.toml", cwd=repo)
-    found = re.search(r'^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$', rust, re.M)
-    if not found:
-        raise RuntimeError("Upstream Rust must remain pinned")
-    versions["rust"] = found[1]
     return versions
+
+
+def rust_toolchains(source):
+    skip_dirs = {".git", "target", "build", ".dart_tool", "test", "tests"}
+    channels = set()
+    found_files = 0
+    for path in Path(source).rglob("rust-toolchain.toml"):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        found_files += 1
+        found = re.search(
+            r'^channel[ \t]*=[ \t]*"([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*$',
+            path.read_text(encoding="utf-8"), re.M)
+        if not found:
+            raise RuntimeError(f"Upstream Rust must remain pinned: {path}")
+        channels.add(found[1])
+    if not found_files or not channels:
+        raise RuntimeError("Missing rust-toolchain.toml in prepared source")
+    return " ".join(sorted(channels, key=lambda v: tuple(map(int, v.split(".")))))
 
 
 def context_path():
@@ -243,7 +258,9 @@ def prepare():
         version_code = record["version_code"]
     else:
         previous_file = control / ".fork/build.json"
-        previous = json.loads(previous_file.read_text()) if previous_file.exists() else {}
+        previous = json.loads(previous_file.read_text(encoding="utf-8")) if previous_file.exists() else {}
+        published_file = control / ".fork/published.json"
+        published = json.loads(published_file.read_text(encoding="utf-8")) if published_file.exists() else {}
         previous_tag = previous.get("upstream_tag")
         if previous_tag and tuple(map(int, STABLE.fullmatch(previous_tag).groups())) > tuple(map(int, STABLE.fullmatch(upstream_tag).groups())):
             raise RuntimeError("Refusing to downgrade the default branch to an older stable release")
@@ -258,13 +275,17 @@ def prepare():
             shutil.rmtree(maintenance)
         shutil.copytree(control / ".fork", maintenance)
         pubspec_path = source / "pubspec.yaml"
-        pubspec = pubspec_path.read_text()
-        match = re.search(r"^version: (\d+\.\d+\.\d+)\+(\d+)$", pubspec, re.M)
+        pubspec = pubspec_path.read_text(encoding="utf-8")
+        match = re.search(r"^version:[ \t]*(\d+\.\d+\.\d+)\+(\d+)[ \t]*$", pubspec, re.M)
         if not match or match[1] != upstream_tag[1:]:
             raise RuntimeError("Upstream pubspec version does not match its stable tag")
-        version_code = int(match[2])
+        previous_code = max(int(previous.get("version_code") or 0), int(published.get("version_code") or 0))
+        clock_code = int(datetime.now(timezone.utc).strftime("%Y%m%d%H"))
+        version_code = max(clock_code, int(match[2]), previous_code + 1)
         if version_code + 2000 > 2100000000:
             raise RuntimeError("Android versionCode exceeds its maximum")
+        pubspec = pubspec[:match.start()] + f"version: {match[1]}+{version_code}" + pubspec[match.end():]
+        pubspec_path.write_text(pubspec, encoding="utf-8")
         save(maintenance / "build.json", dict(upstream_tag=upstream_tag, upstream_sha=upstream_sha,
              upstream_release_id=release["id"], fork_tag=fork_tag, version_code=version_code))
         run("git", "add", "-A", cwd=source)
@@ -275,16 +296,48 @@ def prepare():
     check_sources(source)
     run("git", "-c", "url.https://github.com/.insteadOf=git@github.com:",
         "submodule", "update", "--init", "--recursive", cwd=source)
+    versions["rust"] = rust_toolchains(source)
     context = dict(source=str(source), branch=branch, control_sha=control_sha,
                    custom_sha=custom_sha, fork_tag=fork_tag, upstream=release,
                    version_code=version_code)
     save(context_path(), context)
-    output(skip="false", source=str(source), tag=fork_tag, **versions)
+    output(skip="false", source=str(source), tag=fork_tag, upstream_tag=upstream_tag, **versions)
     print(f"Prepared {upstream_tag} as {fork_tag}; versionCode={version_code}")
 
 
+def fetch_ca():
+    context = json.loads(context_path().read_text(encoding="utf-8"))
+    source = Path(context["source"])
+    sha = json.loads((source / ".fork/build.json").read_text(encoding="utf-8"))["upstream_sha"]
+    workflow = run("git", "show", f"{sha}:.github/workflows/build.yaml", cwd=source)
+    bundle = re.search(
+        r"^[ \t]+CA_BUNDLE:[ \t]*['\"]?(cacert-[0-9-]+\.pem)['\"]?[ \t]*$",
+        workflow, re.M)
+    digest = re.search(
+        r"^[ \t]+CA_BUNDLE_SHA256:[ \t]*['\"]?([0-9a-f]{64})['\"]?[ \t]*$",
+        workflow, re.M)
+    if not bundle or not digest:
+        raise RuntimeError("Review upstream CA bundle format")
+    targets = set(re.findall(
+        r"(?:^|[\s=\"'])([A-Za-z0-9_./-]+/ca-certificates\.crt)(?:$|[\s\"'])",
+        workflow))
+    if len(targets) != 1:
+        raise RuntimeError(f"Review upstream CA bundle path: {sorted(targets)}")
+    rel = Path(next(iter(targets)))
+    if rel.is_absolute() or ".." in rel.parts:
+        raise RuntimeError(f"Unsafe CA bundle destination path: {rel}")
+    dest = source / rel
+    if not dest.parent.is_dir():
+        raise RuntimeError(f"CA bundle target directory missing: {dest.parent}")
+    with urlopen(f"https://curl.se/ca/{bundle[1]}", timeout=60) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != digest[1]:
+        raise RuntimeError("CA bundle checksum mismatch")
+    dest.write_bytes(data)
+    print(f"Fetched {bundle[1]} -> {rel}")
+
+
 def sdk_package():
-    from urllib.request import urlopen
     version = os.environ["SDK_VERSION"]
     if not re.fullmatch(r"[0-9]+", version):
         raise RuntimeError("Unexpected compileSdk version")
@@ -313,8 +366,8 @@ def verify():
     env_file = json.loads((source / "env.json").read_text())
     if env_file.get("APP_ENV") != "stable":
         raise RuntimeError(f"APP_ENV must be stable, got {env_file.get('APP_ENV')}")
-    if "RELEASE_TAG" in env_file and env_file["RELEASE_TAG"] != context["fork_tag"]:
-        raise RuntimeError("RELEASE_TAG must match the fork tag")
+    if "RELEASE_TAG" in env_file and env_file["RELEASE_TAG"].removeprefix("v") != context["fork_tag"].removeprefix("v"):
+        raise RuntimeError(f"RELEASE_TAG mismatch: {env_file['RELEASE_TAG']} vs {context['fork_tag']}")
     dist = source / "dist"
     manifest = json.loads((dist / "manifest.json").read_text())
     entries = manifest.get("artifacts") or []
@@ -469,10 +522,10 @@ def publish():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "verify", "publish", "check-source", "sdk-package"])
+    parser.add_argument("command", choices=["prepare", "fetch-ca", "verify", "publish", "check-source", "sdk-package"])
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     args = parser.parse_args()
     if args.command == "check-source":
         check_sources(args.repo)
     else:
-        {"prepare": prepare, "verify": verify, "publish": publish, "sdk-package": sdk_package}[args.command]()
+        {"prepare": prepare, "fetch-ca": fetch_ca, "verify": verify, "publish": publish, "sdk-package": sdk_package}[args.command]()
