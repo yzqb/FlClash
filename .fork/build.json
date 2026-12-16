@@ -1,7 +1,7 @@
 {
-  "upstream_tag": "v0.9.5",
-  "upstream_sha": "deba70d80d2af509171f9c6465de9d14719f0399",
-  "upstream_release_id": 459135268,
-  "fork_tag": "0.9.5",
-  "version_code": 2026110401
+  "upstream_tag": "v0.9.6",
+  "upstream_sha": "dc3f620159197a3bfeb99f6d70185266d314de42",
+  "upstream_release_id": 483053497,
+  "fork_tag": "0.9.6",
+  "version_code": 2026121614
 }
