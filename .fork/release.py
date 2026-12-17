@@ -223,7 +223,7 @@ def prepare():
             raise RuntimeError("Published body differs from the filtered upstream changelog")
         names = {a["name"] for a in existing_release["assets"]}
         version = fork_tag.removeprefix("v")
-        if not {f"FlClash-dev-{version}-android-arm64.apk", f"FlClash-dev-{version}-SHA256SUMS"} <= names:
+        if not {f"FlClash-{version}-android-arm64.apk", f"FlClash-{version}-SHA256SUMS"} <= names:
             raise RuntimeError("Published release is incomplete")
         print(f"Already published: {fork_tag}")
         output(skip="true")
@@ -437,17 +437,7 @@ def verify():
         raise RuntimeError("APK must have exactly one verified signer")
     if not actual or any(item.lower() != expected for item in actual):
         raise RuntimeError(f"APK signer certificate mismatch: expected {expected}, parsed {actual}")
-    assets = [str(apk), str(dist / checksums), str(dist / "manifest.json")]
-    # Installed 0.9.4 builds still request the old FlClash-dev-* names.
-    legacy_name = f"FlClash-dev-{version}-android-arm64.apk"
-    legacy_checksums = f"FlClash-dev-{version}-SHA256SUMS"
-    if name != legacy_name:
-        shutil.copy2(apk, dist / legacy_name)
-        (dist / legacy_checksums).write_text(f"{digest}  {legacy_name}\n")
-        assets.extend([str(dist / legacy_name), str(dist / legacy_checksums)])
-    elif checksums != legacy_checksums:
-        (dist / legacy_checksums).write_text(f"{digest}  {legacy_name}\n")
-        assets.append(str(dist / legacy_checksums))
+    assets = [str(apk), str(dist / checksums)]
     context["assets"] = assets
     context["verified"] = True
     save(context_path(), context)
